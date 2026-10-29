@@ -20,6 +20,7 @@ from transformers import (AutoFeatureExtractor, AutoImageProcessor, AutoModel,
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 BATCH = 32
+MIN_LEN = 400  # hard floor for wav2vec2/HuBERT/WavLM: conv stack needs >= 400 samples (25 ms at 16 kHz)
 
 
 PRESETS = [
@@ -80,7 +81,7 @@ def crop_img(img, mode):
     return out.resize((224, 224))  # squash: a centre-crop would drop most of the wide strip
 
 
-def extract(folder, model_name, progress, layer=-1, crop="both"):
+def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_ms=25):
     files = sorted(Path(folder).glob("*.png"))
     if not files:
         raise ValueError("No PNG found in folder")
@@ -128,6 +129,11 @@ def extract(folder, model_name, progress, layer=-1, crop="both"):
     model = model.to(DEVICE).eval()
     for i, w in enumerate(wavs):
         x = load_wav(w, sr)
+        floor = MIN_LEN if kind == "ssl" else 0
+        lo = max(int(min_ms * sr / 1000), floor)  # clips shorter than this ...
+        hi = max(int(pad_ms * sr / 1000), floor, lo)  # ... are zero-padded up to this
+        if len(x) < lo:
+            x = np.pad(x, (0, hi - len(x)))
         with torch.no_grad():
             if kind == "whisper":  # 30 s window, pool only over real audio frames (50 Hz)
                 inp = fe(x, sampling_rate=sr, return_tensors="pt").input_features.to(DEVICE)
@@ -184,6 +190,19 @@ class App(tk.Tk):
         ttk.Button(top, text="Save PNG", command=self.save_png).pack(side="right", padx=2)
         ttk.Button(top, text="Save CSV", command=self.save_csv).pack(side="right", padx=2)
 
+        top2 = ttk.Frame(self)
+        top2.pack(fill="x", padx=6)
+        self.min_ms = tk.IntVar(value=25)
+        self.pad_ms = tk.IntVar(value=25)
+        ttk.Label(top2, text="Audio models: zero-pad clips shorter than").pack(side="left")
+        self.min_sp = ttk.Spinbox(top2, from_=0, to=5000, textvariable=self.min_ms, width=6)
+        self.min_sp.pack(side="left", padx=4)
+        ttk.Label(top2, text="ms, up to").pack(side="left")
+        self.pad_sp = ttk.Spinbox(top2, from_=0, to=5000, textvariable=self.pad_ms, width=6)
+        self.pad_sp.pack(side="left", padx=4)
+        ttk.Label(top2, text="ms (wav2vec2/HuBERT/WavLM never go below 25)").pack(side="left")
+        self.on_model()
+
         self.status = tk.StringVar()
         ttk.Label(self, textvariable=self.status).pack(fill="x", padx=6)
 
@@ -229,7 +248,8 @@ class App(tk.Tk):
     def work(self):
         try:
             prog = lambda a, b: self.after(0, self.status.set, f"Classifying {a}/{b}…")
-            files, X, labels, confs = extract(self.folder.get(), self.model.get(), prog, self.layer.get(), self.crop.get())
+            files, X, labels, confs = extract(self.folder.get(), self.model.get(), prog, self.layer.get(), self.crop.get(),
+                                       self.min_ms.get(), self.pad_ms.get())
             k = self.k.get()
             if k > len(files):
                 raise ValueError(f"n clusters ({k}) > number of images ({len(files)})")
@@ -274,6 +294,8 @@ class App(tk.Tk):
     def on_model(self, *_):
         img = kind_of(self.model.get()) in ("image", "dino")
         self.crop_cb.configure(state="readonly" if img else "disabled")
+        for sp in (self.min_sp, self.pad_sp):
+            sp.configure(state="disabled" if img else "normal")
 
     def hover(self, event):
         if self.sc is None or event.inaxes != self.ax:
