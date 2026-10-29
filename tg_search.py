@@ -2,6 +2,7 @@
 """Search a word (or part of a word) in a TextGrid tier and play occurrences.
 Usage: python tg_search.py [file.TextGrid] [file.wav]   (both optional, openable in the GUI)
 Needs: pip install sounddevice soundfile matplotlib praat-parselmouth"""
+from bisect import bisect_left
 import os
 import re
 import subprocess
@@ -46,6 +47,21 @@ def search(words, query, ctx=4):
             ls = words[max(0, i - ctx)][0]  # start of the left context
             re_ = words[min(len(words) - 1, i + ctx)][1]  # end of the right context
             res.append((s, e, w, left, right, ls, re_))
+    return res
+
+
+def search_phone(words, phones, query, pquery, ctx=4):
+    """Words matching query, then phones (exact label) starting inside each matching word.
+    The hit interval is the phone's; the context is the word's."""
+    starts = [p[0] for p in phones]
+    res = []
+    for s, e, w, left, right, ls, re_ in search(words, query, ctx):
+        k = bisect_left(starts, s - 1e-6)
+        while k < len(phones) and phones[k][0] < e - 1e-6:
+            ps, pe, p = phones[k]
+            if p == pquery:
+                res.append((ps, pe, w, left, right, ls, re_))
+            k += 1
     return res
 
 
@@ -176,6 +192,16 @@ class App:
         ttk.Button(top, text="Stop", command=sd.stop).pack(side="left")
         ttk.Button(top, text="Open in Praat", command=self.praat).pack(side="left", padx=(10, 0))
 
+        ph = ttk.Frame(root, padding=(6, 0, 6, 6))
+        ph.pack(fill="x")
+        ttk.Label(ph, text="Phone tier").pack(side="left")
+        self.ptier = ttk.Combobox(ph, values=[], state="readonly", width=24)
+        self.ptier.pack(side="left", padx=4)
+        ttk.Label(ph, text="Phone").pack(side="left")
+        self.pq = ttk.Entry(ph, width=8)
+        self.pq.pack(side="left", padx=4)
+        self.pq.bind("<Return>", lambda _: self.run())
+
         exp = ttk.Frame(root, padding=(6, 0, 6, 6))
         exp.pack(fill="x")
         ttk.Label(exp, text="Export").pack(side="left")
@@ -239,6 +265,8 @@ class App:
         self.tiers = tiers
         self.tier.config(values=list(tiers))
         self.tier.current(0)
+        self.ptier.config(values=list(tiers))
+        self.ptier.set("")
         self.tg_name = os.path.basename(path)
         self.tg_path = os.path.abspath(path)
         self.hits = []
@@ -309,7 +337,7 @@ class App:
         ttk.Button(win, text="Save as text…", command=lambda: self.save_props(rows)).pack(pady=(0, 6))
 
     def save_props(self, rows):
-        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("Text", "*.txt"),("csv", "*.csv")],
+        path = filedialog.asksaveasfilename(defaultextension=".txt", filetypes=[("Text", "*.txt")],
                                             initialdir=self.out_dir or os.getcwd())
         if not path:
             return
@@ -323,11 +351,22 @@ class App:
         if not self.tiers:
             messagebox.showinfo("Search", "Open a TextGrid first.")
             return
-        self.hits = search(self.tiers[self.tier.get()], self.q.get())
+        pq = self.pq.get().strip()
+        if pq:
+            if not self.ptier.get():
+                messagebox.showinfo("Search", "Choose a phone tier.")
+                return
+            self.hits = search_phone(self.tiers[self.tier.get()], self.tiers[self.ptier.get()],
+                                     self.q.get(), pq)
+            self.hl_tier = self.ptier.get()
+        else:
+            self.hits = search(self.tiers[self.tier.get()], self.q.get())
+            self.hl_tier = self.tier.get()
         self.checked.clear()
         self.tree.delete(*self.tree.get_children())
         for i, (s, e, w, l, r, *_) in enumerate(self.hits):
-            self.tree.insert("", "end", iid=str(i), values=("☐", f"{s:.2f}", l, w, r))
+            self.tree.insert("", "end", iid=str(i),
+                             values=("☐", f"{s:.2f}", l, w + (f"  [{pq}]" if pq else ""), r))
         self.status.config(text=f"{len(self.hits)} occurrence(s)")
 
     def play(self):
@@ -371,7 +410,7 @@ class App:
                 base = os.path.join(folder, f"{stem}_{t0:.2f}_{safe}" + (f"_{suffix}" if suffix else ""))
                 seg = self.data[int(t0 * self.sr):int(t1 * self.sr)]
                 sf.write(base + ".wav", seg, self.sr)
-                draw_segment(base + ".png", seg, self.sr, t0, self.tiers, self.tier.get(), (s, e))
+                draw_segment(base + ".png", seg, self.sr, t0, self.tiers, self.hl_tier, (s, e))
         except Exception as ex:
             messagebox.showerror("Export", str(ex))
             return

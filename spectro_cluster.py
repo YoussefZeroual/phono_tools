@@ -28,6 +28,7 @@ PRESETS = [
     "openai/whisper-small",
     "facebook/wav2vec2-xls-r-300m",
     "facebook/hubert-base-ls960",
+    "microsoft/wavlm-base-plus",
     "MIT/ast-finetuned-audioset-10-10-0.4593",
     "laion/clap-htsat-unfused",
 ]
@@ -58,7 +59,28 @@ def load_wav(path, sr):
     return x
 
 
-def extract(folder, model_name, progress):
+# Pixel boxes (left, top, right, bottom) of the waveform / spectrogram panels in the PNGs
+# (height 776, frames at x=131..1527). Words / phones / speaker tiers and axes are cut away.
+WAVE_BOX = (134, 17, 1525, 115)
+SPEC_BOX = (134, 124, 1525, 427)
+CROPS = ["both", "spectrogram", "waveform"]
+
+
+def crop_img(img, mode):
+    img = img.convert("RGB")
+    if img.height != 776 or img.width < 1528:
+        raise ValueError(f"Unexpected PNG size {img.size} (expected height 776): adjust WAVE_BOX / SPEC_BOX")
+    if mode == "both":
+        a, b = img.crop(WAVE_BOX), img.crop(SPEC_BOX)
+        out = Image.new("RGB", (a.width, a.height + b.height), "white")
+        out.paste(a, (0, 0))
+        out.paste(b, (0, a.height))
+    else:
+        out = img.crop(WAVE_BOX if mode == "waveform" else SPEC_BOX)
+    return out.resize((224, 224))  # squash: a centre-crop would drop most of the wide strip
+
+
+def extract(folder, model_name, progress, layer=-1, crop="both"):
     files = sorted(Path(folder).glob("*.png"))
     if not files:
         raise ValueError("No PNG found in folder")
@@ -70,14 +92,15 @@ def extract(folder, model_name, progress):
         cls = AutoModel if kind == "dino" else AutoModelForImageClassification
         model = cls.from_pretrained(model_name).to(DEVICE).eval()
         for i in range(0, len(files), BATCH):
-            imgs = [Image.open(f).convert("RGB") for f in files[i:i + BATCH]]
+            imgs = [crop_img(Image.open(f), crop) for f in files[i:i + BATCH]]
             inp = proc(imgs, return_tensors="pt").to(DEVICE)
             with torch.no_grad():
                 if kind == "dino":
-                    h = model(**inp).last_hidden_state[:, 0]
+                    out = model(**inp, output_hidden_states=True)
+                    h = (out.last_hidden_state if layer == -1 else out.hidden_states[layer])[:, 0]
                 else:
                     out = model(**inp, output_hidden_states=True)
-                    h = out.hidden_states[-1]
+                    h = out.hidden_states[layer]
                     h = h.mean(dim=(2, 3)) if h.dim() == 4 else h[:, 0]  # CNN: GAP, ViT: CLS
                     conf, idx = out.logits.softmax(-1).max(-1)
                     for j, (c, k) in enumerate(zip(conf.tolist(), idx.tolist())):
@@ -109,12 +132,13 @@ def extract(folder, model_name, progress):
             if kind == "whisper":  # 30 s window, pool only over real audio frames (50 Hz)
                 inp = fe(x, sampling_rate=sr, return_tensors="pt").input_features.to(DEVICE)
                 n = min(1500, max(1, int(len(x) / sr * 50)))
-                h = model(inp).last_hidden_state[:, :n].mean(1)
+                out = model(inp, output_hidden_states=True)
+                h = (out.last_hidden_state if layer == -1 else out.hidden_states[layer])[:, :n].mean(1)
             else:
                 inp = fe(x, sampling_rate=sr, return_tensors="pt").to(DEVICE)
                 if kind == "ast":
                     out = model(**inp, output_hidden_states=True)
-                    h = out.hidden_states[-1][:, :2].mean(1)
+                    h = out.hidden_states[layer][:, :2].mean(1)
                     c, k = out.logits.softmax(-1).max(-1)
                     labels[i] = model.config.id2label[int(k)]
                     confs[i] = float(c)
@@ -122,7 +146,8 @@ def extract(folder, model_name, progress):
                     h = model.get_audio_features(**inp)
                     h = getattr(h, "pooler_output", h)
                 else:
-                    h = model(**inp).last_hidden_state.mean(1)
+                    out = model(**inp, output_hidden_states=True)
+                    h = (out.last_hidden_state if layer == -1 else out.hidden_states[layer]).mean(1)
         feats.append(h.cpu().numpy())
         progress(i + 1, len(wavs))
     return files, np.vstack(feats), labels, confs
@@ -132,11 +157,13 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Spectrogram clustering")
-        self.geometry("1200x700")
+        self.geometry("1400x700")
         self.df = None
         self.folder = tk.StringVar()
         self.model = tk.StringVar(value="facebook/convnext-tiny-224")
         self.k = tk.IntVar(value=5)
+        self.layer = tk.IntVar(value=-1)
+        self.crop = tk.StringVar(value="both")
 
         top = ttk.Frame(self)
         top.pack(fill="x", padx=6, pady=6)
@@ -144,6 +171,12 @@ class App(tk.Tk):
         ttk.Entry(top, textvariable=self.folder, width=40).pack(side="left", padx=4)
         ttk.Label(top, text="Model").pack(side="left")
         ttk.Combobox(top, textvariable=self.model, values=PRESETS, width=38).pack(side="left", padx=4)
+        ttk.Label(top, text="layer (-1=last)").pack(side="left")
+        ttk.Spinbox(top, from_=-1, to=48, textvariable=self.layer, width=4).pack(side="left", padx=4)
+        ttk.Label(top, text="crop (PNG models)").pack(side="left")
+        self.crop_cb = ttk.Combobox(top, textvariable=self.crop, values=CROPS, state="readonly", width=11)
+        self.crop_cb.pack(side="left", padx=4)
+        self.model.trace_add("write", self.on_model)
         ttk.Label(top, text="n clusters").pack(side="left")
         ttk.Spinbox(top, from_=2, to=100, textvariable=self.k, width=4).pack(side="left", padx=4)
         self.run_btn = ttk.Button(top, text="Run", command=self.run)
@@ -196,7 +229,7 @@ class App(tk.Tk):
     def work(self):
         try:
             prog = lambda a, b: self.after(0, self.status.set, f"Classifying {a}/{b}…")
-            files, X, labels, confs = extract(self.folder.get(), self.model.get(), prog)
+            files, X, labels, confs = extract(self.folder.get(), self.model.get(), prog, self.layer.get(), self.crop.get())
             k = self.k.get()
             if k > len(files):
                 raise ValueError(f"n clusters ({k}) > number of images ({len(files)})")
@@ -237,6 +270,10 @@ class App(tk.Tk):
         self.fig.tight_layout()
         self.canvas.draw()
         self.status.set("Done")
+
+    def on_model(self, *_):
+        img = kind_of(self.model.get()) in ("image", "dino")
+        self.crop_cb.configure(state="readonly" if img else "disabled")
 
     def hover(self, event):
         if self.sc is None or event.inaxes != self.ax:
