@@ -14,6 +14,7 @@ from PIL import Image, ImageTk
 from scipy.signal import resample_poly
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
 from transformers import (AutoFeatureExtractor, AutoImageProcessor, AutoModel,
                           AutoModelForAudioClassification,
                           AutoModelForImageClassification, ClapModel)
@@ -159,6 +160,40 @@ def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_
     return files, np.vstack(feats), labels, confs
 
 
+FEATS = ["f0", "F1", "F2", "F3", "CoG", "SD", "skew", "kurt"]
+F0_RANGE = (75, 500)  # Hz, pitch search range
+FORMANT_MAX = 5500    # Hz, Praat "maximum formant" (about 5500 female / 5000 male)
+
+
+def acoustic_features(wav):
+    """Mean f0, mean F1-F3 (Praat) and spectral CoG / SD / skewness / kurtosis of the whole clip.
+    A feature that cannot be computed (clip too short, unvoiced...) is NaN."""
+    import parselmouth
+    from parselmouth.praat import call
+    snd = parselmouth.Sound(str(wav)).convert_to_mono()
+    r = dict.fromkeys(FEATS, np.nan)
+    try:
+        pitch = snd.to_pitch(pitch_floor=F0_RANGE[0], pitch_ceiling=F0_RANGE[1])
+        r["f0"] = call(pitch, "Get mean", 0, 0, "Hertz")
+    except Exception:
+        pass
+    try:
+        fm = snd.to_formant_burg(maximum_formant=FORMANT_MAX)
+        for n in (1, 2, 3):
+            r[f"F{n}"] = call(fm, "Get mean", n, 0, 0, "Hertz")
+    except Exception:
+        pass
+    try:
+        sp = snd.to_spectrum()
+        r["CoG"] = call(sp, "Get centre of gravity", 2)
+        r["SD"] = call(sp, "Get standard deviation", 2)
+        r["skew"] = call(sp, "Get skewness", 2)
+        r["kurt"] = call(sp, "Get kurtosis", 2)
+    except Exception:
+        pass
+    return r
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -201,6 +236,8 @@ class App(tk.Tk):
         self.pad_sp = ttk.Spinbox(top2, from_=0, to=5000, textvariable=self.pad_ms, width=6)
         self.pad_sp.pack(side="left", padx=4)
         ttk.Label(top2, text="ms (wav2vec2/HuBERT/WavLM never go below 25)").pack(side="left")
+        self.feat_btn = ttk.Button(top2, text="Acoustic features", command=self.open_features)
+        self.feat_btn.pack(side="right")
         self.on_model()
 
         self.status = tk.StringVar()
@@ -290,6 +327,114 @@ class App(tk.Tk):
         self.fig.tight_layout()
         self.canvas.draw()
         self.status.set("Done")
+
+    def open_features(self):
+        if not self.folder.get():
+            return messagebox.showwarning("Missing", "Pick a folder")
+        self.run_folder = self.folder.get()
+        self.feat_btn.state(["disabled"])
+        threading.Thread(target=self.feat_work, daemon=True).start()
+
+    def feat_work(self):
+        try:
+            try:
+                import parselmouth  # noqa: F401
+            except ImportError:
+                raise ValueError("Missing package: pip install praat-parselmouth")
+            files = sorted(Path(self.run_folder).glob("*.png"))
+            if not files:
+                raise ValueError("No PNG found in folder")
+            rows = []
+            for i, f in enumerate(files):
+                w = f.with_suffix(".wav")
+                if not w.exists():
+                    raise ValueError(f"Missing wav: {w.name}")
+                rows.append({"file": f.name, **acoustic_features(w)})
+                self.after(0, self.status.set, f"Features {i + 1}/{len(files)}…")
+            df = pd.DataFrame(rows)
+            df["cluster"] = np.nan
+            df["dist"] = np.nan
+            self.after(0, self.show_features, df)
+        except Exception as e:
+            self.after(0, messagebox.showerror, "Error", str(e))
+            self.after(0, self.status.set, "Error")
+        finally:
+            self.after(0, self.feat_btn.state, ["!disabled"])
+
+    def show_features(self, df):
+        if getattr(self, "fwin", None) is not None and self.fwin.winfo_exists():
+            self.fwin.destroy()
+        win = self.fwin = tk.Toplevel(self)
+        win.title("Acoustic features")
+        win.geometry("950x600")
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=6, pady=6)
+        ttk.Label(bar, text="Use:").pack(side="left")
+        self.fvars = {}
+        for c in FEATS:
+            v = self.fvars[c] = tk.BooleanVar(value=True)
+            ttk.Checkbutton(bar, text=c, variable=v).pack(side="left", padx=2)
+        self.fk = tk.IntVar(value=3)
+        ttk.Label(bar, text="n clusters").pack(side="left", padx=(12, 0))
+        ttk.Spinbox(bar, from_=2, to=50, textvariable=self.fk, width=4).pack(side="left", padx=4)
+        ttk.Button(bar, text="Cluster", command=self.f_cluster).pack(side="left", padx=4)
+        ttk.Button(bar, text="Sort by checked", command=self.f_sort_checked).pack(side="left", padx=4)
+
+        frame = ttk.Frame(win)
+        frame.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        cols = ["file", "cluster"] + FEATS
+        self.ftree = ttk.Treeview(frame, columns=cols, show="headings")
+        for c in cols:
+            self.ftree.heading(c, text=c, command=lambda c=c: self.f_sort(c))
+            self.ftree.column(c, width=250 if c == "file" else 70, anchor="w" if c == "file" else "e")
+        sb = ttk.Scrollbar(frame, command=self.ftree.yview)
+        self.ftree.configure(yscrollcommand=sb.set)
+        self.ftree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.fsort = None
+        self.f_fill(df)
+        self.status.set(f"Features computed for {len(df)} clips")
+
+    def f_fill(self, df):
+        self.fdf = df.reset_index(drop=True)
+        self.ftree.delete(*self.ftree.get_children())
+        for _, r in self.fdf.iterrows():
+            vals = [r["file"], "" if pd.isna(r["cluster"]) else int(r["cluster"])]
+            vals += ["" if pd.isna(r[c]) else f"{r[c]:.2f}" for c in FEATS]
+            self.ftree.insert("", "end", values=vals)
+
+    def f_sel(self):
+        return [c for c in FEATS if self.fvars[c].get()]
+
+    def f_sort(self, col):  # click a header: sort by that column, click again to reverse
+        asc = self.fsort != (col, True)
+        self.fsort = (col, asc)
+        self.f_fill(self.fdf.sort_values(col, ascending=asc, na_position="last"))
+
+    def f_sort_checked(self):  # lexicographic sort on the checked features, in column order
+        cols = self.f_sel()
+        if cols:
+            self.f_fill(self.fdf.sort_values(cols, na_position="last"))
+
+    def f_cluster(self):
+        cols = self.f_sel()
+        if not cols:
+            return messagebox.showwarning("Features", "Check at least one feature")
+        d = self.fdf.dropna(subset=cols)  # clips with a missing checked feature are not clustered
+        k = self.fk.get()
+        if k > len(d):
+            return messagebox.showerror(
+                "Features", f"n clusters ({k}) > usable clips ({len(d)}; {len(self.fdf) - len(d)} have missing values)")
+        X = StandardScaler().fit_transform(d[cols].values)
+        km = KMeans(n_clusters=k, n_init=10, random_state=0).fit(X)
+        order = pd.Series(km.labels_).value_counts().index.tolist()  # 0 = largest
+        remap = {old: new for new, old in enumerate(order)}
+        df = self.fdf.copy()
+        df["cluster"] = np.nan
+        df["dist"] = np.nan
+        df.loc[d.index, "cluster"] = [remap[c] for c in km.labels_]
+        df.loc[d.index, "dist"] = np.linalg.norm(X - km.cluster_centers_[km.labels_], axis=1)
+        self.f_fill(df.sort_values(["cluster", "dist"], na_position="last"))
 
     def on_model(self, *_):
         img = kind_of(self.model.get()) in ("image", "dino")
