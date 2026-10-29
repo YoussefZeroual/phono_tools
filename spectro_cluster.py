@@ -1,7 +1,7 @@
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import numpy as np
 import pandas as pd
@@ -11,7 +11,7 @@ import torch
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from PIL import Image, ImageTk
-from scipy.signal import resample_poly
+from scipy.signal import butter, resample_poly, sosfiltfilt
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
@@ -165,26 +165,38 @@ F0_RANGE = (75, 500)  # Hz, pitch search range
 FORMANT_MAX = 5500    # Hz, Praat "maximum formant" (about 5500 female / 5000 male)
 
 
-def acoustic_features(wav):
-    """Mean f0, mean F1-F3 (Praat) and spectral CoG / SD / skewness / kurtosis of the whole clip.
-    A feature that cannot be computed (clip too short, unvoiced...) is NaN."""
+def acoustic_features(wav, burst=None, win_ms=20, vow_ms=50):
+    """Mean f0, mean F1-F3 (Praat) and spectral CoG / SD / skewness / kurtosis.
+    burst=None: whole clip. burst=t (s): spectral moments on [t, t+win_ms] (Hamming),
+    f0/formants on [t, t+vow_ms]. A feature that cannot be computed is NaN."""
     import parselmouth
     from parselmouth.praat import call
     snd = parselmouth.Sound(str(wav)).convert_to_mono()
     r = dict.fromkeys(FEATS, np.nan)
+    if burst is None:
+        spec_snd = vow_snd = snd
+    else:
+        t0 = min(max(burst, 0.0), snd.xmax - 1e-3)
+        try:
+            spec_snd = snd.extract_part(t0, min(t0 + win_ms / 1000, snd.xmax),
+                                        parselmouth.WindowShape.HAMMING, 1.0, False)
+            vow_snd = snd.extract_part(t0, min(t0 + vow_ms / 1000, snd.xmax),
+                                       parselmouth.WindowShape.RECTANGULAR, 1.0, False)
+        except Exception:
+            return r
     try:
-        pitch = snd.to_pitch(pitch_floor=F0_RANGE[0], pitch_ceiling=F0_RANGE[1])
+        pitch = vow_snd.to_pitch(pitch_floor=F0_RANGE[0], pitch_ceiling=F0_RANGE[1])
         r["f0"] = call(pitch, "Get mean", 0, 0, "Hertz")
     except Exception:
         pass
     try:
-        fm = snd.to_formant_burg(maximum_formant=FORMANT_MAX)
+        fm = vow_snd.to_formant_burg(maximum_formant=FORMANT_MAX)
         for n in (1, 2, 3):
             r[f"F{n}"] = call(fm, "Get mean", n, 0, 0, "Hertz")
     except Exception:
         pass
     try:
-        sp = snd.to_spectrum()
+        sp = spec_snd.to_spectrum()
         r["CoG"] = call(sp, "Get centre of gravity", 2)
         r["SD"] = call(sp, "Get standard deviation", 2)
         r["skew"] = call(sp, "Get skewness", 2)
@@ -194,12 +206,55 @@ def acoustic_features(wav):
     return r
 
 
+def detect_burst(x, sr, hp_hz=1500, frame_ms=3.0, thr_db=8.0):
+    """Burst onset in s from the clip start, or None. High-pass the signal, take the short-time
+    energy in dB (hop 1 ms) and pick the largest frame-to-frame rise; None if the rise < thr_db."""
+    y = sosfiltfilt(butter(4, hp_hz, btype="highpass", fs=sr, output="sos"), x)
+    n = max(2, int(frame_ms / 1000 * sr))
+    hop = max(1, int(0.001 * sr))
+    if len(y) < n + 2 * hop:
+        return None
+    starts = np.arange(0, len(y) - n + 1, hop)
+    cs = np.concatenate([[0.0], np.cumsum(y.astype(np.float64) ** 2)])
+    db = 10 * np.log10(cs[starts + n] - cs[starts] + 1e-12)
+    d = np.diff(db)
+    i = int(np.argmax(d))
+    if d[i] < thr_db:
+        return None
+    return (starts[i + 1] + n - hop) / sr  # the new samples of the jumping frame hold the burst
+
+
+def clip_row(wav, params, manual_ms=None):
+    """burst_ms + features of one clip; burst-aligned if params['align'] (NaN if no burst found)."""
+    r = {"burst_ms": np.nan}
+    if not params["align"]:
+        r.update(acoustic_features(wav))
+        return r
+    if manual_ms is not None:
+        t = manual_ms / 1000
+    else:
+        try:
+            x, sr = sf.read(str(wav), dtype="float32")
+            x = x.mean(1) if x.ndim > 1 else x
+            t = detect_burst(x, sr, params["hp"], params["frame"], params["thr"])
+        except Exception:
+            t = None
+    if t is None:
+        r.update(dict.fromkeys(FEATS, np.nan))
+        return r
+    r["burst_ms"] = t * 1000
+    r.update(acoustic_features(wav, t, params["win"], params["vow"]))
+    return r
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Spectrogram clustering")
         self.geometry("1400x700")
         self.df = None
+        self.manual = {}  # file -> manual burst (ms from clip start)
+        self.manual_folder = None
         self.folder = tk.StringVar()
         self.model = tk.StringVar(value="facebook/convnext-tiny-224")
         self.k = tk.IntVar(value=5)
@@ -239,6 +294,23 @@ class App(tk.Tk):
         self.feat_btn = ttk.Button(top2, text="Acoustic features", command=self.open_features)
         self.feat_btn.pack(side="right")
         self.on_model()
+
+        top3 = ttk.Frame(self)
+        top3.pack(fill="x", padx=6)
+        self.align = tk.BooleanVar(value=False)
+        self.hp_hz = tk.IntVar(value=1500)
+        self.frame_ms = tk.DoubleVar(value=3.0)
+        self.thr_db = tk.DoubleVar(value=8.0)
+        self.win_ms = tk.IntVar(value=20)
+        self.vow_ms = tk.IntVar(value=50)
+        ttk.Checkbutton(top3, text="Features aligned on burst", variable=self.align).pack(side="left")
+        for label, var, lo, hi, inc in [("high-pass Hz", self.hp_hz, 200, 8000, 100),
+                                        ("frame ms", self.frame_ms, 0.5, 20, 0.5),
+                                        ("threshold dB", self.thr_db, 1, 30, 1),
+                                        ("moments window ms", self.win_ms, 5, 200, 5),
+                                        ("f0/formants window ms", self.vow_ms, 10, 500, 10)]:
+            ttk.Label(top3, text=label).pack(side="left", padx=(10, 0))
+            ttk.Spinbox(top3, from_=lo, to=hi, increment=inc, textvariable=var, width=6).pack(side="left", padx=2)
 
         self.status = tk.StringVar()
         ttk.Label(self, textvariable=self.status).pack(fill="x", padx=6)
@@ -332,6 +404,10 @@ class App(tk.Tk):
         if not self.folder.get():
             return messagebox.showwarning("Missing", "Pick a folder")
         self.run_folder = self.folder.get()
+        self.fparams = dict(align=self.align.get(), hp=self.hp_hz.get(), frame=self.frame_ms.get(),
+                            thr=self.thr_db.get(), win=self.win_ms.get(), vow=self.vow_ms.get())
+        if self.run_folder != self.manual_folder:  # manual bursts belong to one folder
+            self.manual, self.manual_folder = {}, self.run_folder
         self.feat_btn.state(["disabled"])
         threading.Thread(target=self.feat_work, daemon=True).start()
 
@@ -349,7 +425,7 @@ class App(tk.Tk):
                 w = f.with_suffix(".wav")
                 if not w.exists():
                     raise ValueError(f"Missing wav: {w.name}")
-                rows.append({"file": f.name, **acoustic_features(w)})
+                rows.append({"file": f.name, **clip_row(w, self.fparams, self.manual.get(f.name))})
                 self.after(0, self.status.set, f"Features {i + 1}/{len(files)}…")
             df = pd.DataFrame(rows)
             df["cluster"] = np.nan
@@ -382,11 +458,12 @@ class App(tk.Tk):
 
         frame = ttk.Frame(win)
         frame.pack(fill="both", expand=True, padx=6, pady=(0, 6))
-        cols = ["file", "cluster"] + FEATS
+        cols = ["file", "cluster", "burst_ms"] + FEATS
         self.ftree = ttk.Treeview(frame, columns=cols, show="headings")
         for c in cols:
             self.ftree.heading(c, text=c, command=lambda c=c: self.f_sort(c))
             self.ftree.column(c, width=250 if c == "file" else 70, anchor="w" if c == "file" else "e")
+        self.ftree.bind("<Double-1>", self.f_edit_burst)
         sb = ttk.Scrollbar(frame, command=self.ftree.yview)
         self.ftree.configure(yscrollcommand=sb.set)
         self.ftree.pack(side="left", fill="both", expand=True)
@@ -399,9 +476,39 @@ class App(tk.Tk):
         self.fdf = df.reset_index(drop=True)
         self.ftree.delete(*self.ftree.get_children())
         for _, r in self.fdf.iterrows():
-            vals = [r["file"], "" if pd.isna(r["cluster"]) else int(r["cluster"])]
+            vals = [r["file"], "" if pd.isna(r["cluster"]) else int(r["cluster"]),
+                    "" if pd.isna(r["burst_ms"]) else f"{r['burst_ms']:.1f}" + ("*" if r["file"] in self.manual else "")]
             vals += ["" if pd.isna(r[c]) else f"{r[c]:.2f}" for c in FEATS]
             self.ftree.insert("", "end", values=vals)
+
+    def f_edit_burst(self, event):  # double-click a burst_ms cell to set it by hand (* = manual)
+        if self.ftree.identify_column(event.x) != "#3":
+            return
+        if not self.fparams["align"]:
+            return messagebox.showinfo("Burst", "Tick 'Features aligned on burst' and recompute first")
+        item = self.ftree.identify_row(event.y)
+        if not item:
+            return
+        name = str(self.ftree.item(item, "values")[0])
+        cur = self.manual.get(name)
+        s = simpledialog.askstring(
+            "Burst", f"{name}\nBurst time in ms from the start of the wav (empty = automatic):",
+            initialvalue="" if cur is None else f"{cur:g}", parent=self.fwin)
+        if s is None:
+            return
+        try:
+            if s.strip():
+                self.manual[name] = float(s)
+            else:
+                self.manual.pop(name, None)
+        except ValueError:
+            return messagebox.showerror("Burst", "Not a number")
+        i = self.fdf.index[self.fdf.file == name][0]
+        row = clip_row(Path(self.run_folder) / (Path(name).stem + ".wav"), self.fparams, self.manual.get(name))
+        for k, v in row.items():
+            self.fdf.at[i, k] = v
+        self.fdf.loc[i, ["cluster", "dist"]] = np.nan  # re-run Cluster after editing
+        self.f_fill(self.fdf)
 
     def f_sel(self):
         return [c for c in FEATS if self.fvars[c].get()]
