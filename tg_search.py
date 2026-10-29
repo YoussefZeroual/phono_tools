@@ -65,6 +65,33 @@ def search_phone(words, phones, query, pquery, ctx=4):
     return res
 
 
+def write_textgrid(path, tiers, t0, t1):
+    """Long-format TextGrid of the window t0-t1 (times shifted to start at 0); gaps become empty intervals."""
+    q = lambda t: t.replace('"', '""')
+    dur = t1 - t0
+    out = ['File type = "ooTextFile"', 'Object class = "TextGrid"', "",
+           "xmin = 0", f"xmax = {dur}", "tiers? <exists>", f"size = {len(tiers)}", "item []:"]
+    for n, (name, words) in enumerate(tiers.items(), 1):
+        ivs, pos = [], 0.0
+        for a, b, txt in words:
+            a, b = max(a, t0) - t0, min(b, t1) - t0
+            if b <= a:
+                continue
+            if a > pos:
+                ivs.append((pos, a, ""))
+            ivs.append((a, b, txt))
+            pos = b
+        if pos < dur:
+            ivs.append((pos, dur, ""))
+        out += [f"    item [{n}]:", '        class = "IntervalTier"', f'        name = "{q(name)}"',
+                "        xmin = 0", f"        xmax = {dur}", f"        intervals: size = {len(ivs)}"]
+        for k, (a, b, txt) in enumerate(ivs, 1):
+            out += [f"        intervals [{k}]:", f"            xmin = {a}", f"            xmax = {b}",
+                    f'            text = "{q(txt)}"']
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+
+
 def draw_segment(png, x, sr, t0, tiers, hl_tier, hl, fmax=5000):
     """Waveform + spectrogram + all tiers of the window starting at t0, saved to png."""
     import numpy as np
@@ -216,6 +243,8 @@ class App:
         ttk.Label(exp, text="Suffix").pack(side="left", padx=(10, 2))
         self.suffix = ttk.Entry(exp, width=12)
         self.suffix.pack(side="left")
+        self.xtg = tk.BooleanVar(value=False)
+        ttk.Checkbutton(exp, text="TextGrid", variable=self.xtg).pack(side="left", padx=(10, 0))
         ttk.Button(exp, text="Export wav + picture…", command=self.export).pack(side="left", padx=(10, 0))
         ttk.Button(exp, text="Select all", command=lambda: self.set_all(True)).pack(side="left", padx=(10, 2))
         ttk.Button(exp, text="Deselect all", command=lambda: self.set_all(False)).pack(side="left")
@@ -411,6 +440,8 @@ class App:
                 seg = self.data[int(t0 * self.sr):int(t1 * self.sr)]
                 sf.write(base + ".wav", seg, self.sr)
                 draw_segment(base + ".png", seg, self.sr, t0, self.tiers, self.hl_tier, (s, e))
+                if self.xtg.get():
+                    write_textgrid(base + ".TextGrid", self.tiers, t0, t0 + len(seg) / self.sr)
         except Exception as ex:
             messagebox.showerror("Export", str(ex))
             return
