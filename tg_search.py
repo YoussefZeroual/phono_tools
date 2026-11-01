@@ -142,13 +142,18 @@ def draw_segment(png, x, sr, t0, tiers, hl_tier, hl, fmax=5000):
     fig.savefig(png, bbox_inches="tight")
 
 
-COLS = ("word", "start", "f0_Hz", "F1_Hz", "F2_Hz", "CoG_Hz", "SD_Hz", "skewness", "kurtosis", "VOT_ms")
+COLS = ("word", "start", "f0_Hz", "F1_Hz", "F2_Hz", "F3_Hz", "CoG_Hz", "SD_Hz", "skewness", "kurtosis",
+        "VOT_ms", "f0_burst_Hz", "int_burst_dB")
 
 
-def acoustics(data, sr, s, e, fmax=5500, f0min=75, f0max=500, ctx=0.2):
-    """Return [f0, F1, F2, CoG, SD, skewness, kurtosis, VOT_ms] for the interval s-e.
+def acoustics(data, sr, s, e, fmax=5500, f0min=75, f0max=500, ctx=0.2, burst=False, win=0.010):
+    """Return [f0, F1, F2, F3, CoG, SD, skewness, kurtosis, VOT_ms, f0_burst, int_burst_dB] for s-e.
+    f0_burst and int_burst_dB are measured on the same window as the burst moments (burst to burst+win);
+    int_burst_dB is the RMS level in dB relative to full scale (relative values only).
     Pitch/formants are computed on a padded window (ctx) and averaged over s-e;
-    the spectral moments are computed on s-e only. VOT is a rough estimate."""
+    the spectral moments are computed on s-e only, or, with burst=True, on a win-long
+    window starting at the estimated burst (Hanning window + 1 kHz Hann high-pass).
+    VOT (and the burst position) is a rough estimate."""
     import numpy as np
     import parselmouth
     from parselmouth.praat import call
@@ -161,14 +166,15 @@ def acoustics(data, sr, s, e, fmax=5500, f0min=75, f0max=500, ctx=0.2):
     snd = parselmouth.Sound(seg, sr)
     pitch = snd.to_pitch(pitch_floor=f0min, pitch_ceiling=f0max)
     form = snd.to_formant_burg(maximum_formant=fmax)
-    spec = snd.extract_part(from_time=rs, to_time=re_).to_spectrum()
     f0 = call(pitch, "Get mean", rs, re_, "Hertz")
     f1 = call(form, "Get mean", 1, rs, re_, "hertz")
     f2 = call(form, "Get mean", 2, rs, re_, "hertz")
+    f3 = call(form, "Get mean", 3, rs, re_, "hertz")
 
     # VOT (estimate): burst = steepest rise of the smoothed |dx| envelope,
     # voicing onset = first voiced pitch frame after the burst
     vot = float("nan")
+    tb = None
     y = seg[int(rs * sr):int(re_ * sr)]
     if len(y) > 8:
         n = max(1, int(0.002 * sr))
@@ -179,8 +185,27 @@ def acoustics(data, sr, s, e, fmax=5500, f0min=75, f0max=500, ctx=0.2):
         v = t[(t > tb) & (t <= re_) & (f > 0)]
         if len(v):
             vot = (v[0] - tb) * 1000
-    return [f0, f1, f2, spec.get_center_of_gravity(), spec.get_standard_deviation(),
-            spec.get_skewness(), spec.get_kurtosis(), vot]
+    f0b = ib = float("nan")
+    if tb is not None:  # same window as the burst moments: burst to burst + win
+        tw = min(tb + win, snd.xmax)
+        pb = snd.to_pitch(time_step=0.002, pitch_floor=f0min, pitch_ceiling=f0max)
+        f0b = call(pb, "Get mean", tb, tw, "Hertz")
+        yw = seg[int(tb * sr):int(tw * sr)]
+        if len(yw):
+            ib = 10 * np.log10(np.mean(yw ** 2) + 1e-20)
+
+    spec = None
+    if burst:
+        if tb is not None:  # tmin = burst, tmax = burst + win
+            part = snd.extract_part(from_time=tb, to_time=min(tb + win, snd.xmax),
+                                    window_shape=parselmouth.WindowShape.HANNING)
+            spec = call(part, "Filter (pass Hann band)", 1000, 0, 100).to_spectrum()
+    else:
+        spec = snd.extract_part(from_time=rs, to_time=re_).to_spectrum()
+    nan = float("nan")
+    m = ([spec.get_center_of_gravity(), spec.get_standard_deviation(),
+          spec.get_skewness(), spec.get_kurtosis()] if spec is not None else [nan] * 4)
+    return [f0, f1, f2, f3] + m + [vot, f0b, ib]
 
 
 class App:
@@ -249,6 +274,12 @@ class App:
         ttk.Button(exp, text="Select all", command=lambda: self.set_all(True)).pack(side="left", padx=(10, 2))
         ttk.Button(exp, text="Deselect all", command=lambda: self.set_all(False)).pack(side="left")
         ttk.Button(exp, text="Acoustic properties", command=self.props).pack(side="left", padx=(10, 0))
+        self.burst = tk.BooleanVar(value=False)
+        ttk.Checkbutton(exp, text="Burst moments (Hann + HP 1 kHz)", variable=self.burst).pack(side="left", padx=(6, 2))
+        ttk.Label(exp, text="Win (s, rec. 0.010)").pack(side="left")
+        self.win = ttk.Entry(exp, width=6)
+        self.win.insert(0, "0.010")
+        self.win.pack(side="left", padx=2)
 
         cols = ("chk", "time", "left", "word", "right")
         self.tree = ttk.Treeview(root, columns=cols, show="headings", height=20)
@@ -348,9 +379,11 @@ class App:
             return
         rows = []
         try:
+            win = float(self.win.get())
             for i in idx:
                 s, e, w, *_ = self.hits[i]
-                rows.append([w, f"{s:.3f}"] + [f"{v:.2f}" for v in acoustics(self.data, self.sr, s, e)])
+                rows.append([w, f"{s:.3f}"] + [f"{v:.2f}" for v in acoustics(
+                    self.data, self.sr, s, e, burst=self.burst.get(), win=win)])
         except Exception as ex:
             messagebox.showerror("Acoustics", str(ex))
             return

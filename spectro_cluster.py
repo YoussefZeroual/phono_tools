@@ -1,3 +1,4 @@
+import re
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -14,6 +15,11 @@ from PIL import Image, ImageTk
 from scipy.signal import butter, resample_poly, sosfiltfilt
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import balanced_accuracy_score, confusion_matrix
+from sklearn.model_selection import LeaveOneGroupOut, StratifiedKFold, cross_val_predict
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from transformers import (AutoFeatureExtractor, AutoImageProcessor, AutoModel,
                           AutoModelForAudioClassification,
@@ -82,6 +88,28 @@ def crop_img(img, mode):
     return out.resize((224, 224))  # squash: a centre-crop would drop most of the wide strip
 
 
+def pooled(out, layer, pool, final=None):
+    """Pooled hidden state of one layer (int; -1 uses `final` if given) or, for layer == "all",
+    a list with every layer."""
+    hs = out.hidden_states
+    if layer == "all":
+        res = [pool(h) for h in hs]
+        if final is not None:
+            res[-1] = pool(final)
+        return res
+    return pool(final if layer == -1 and final is not None else hs[layer])
+
+
+def to_np(h):
+    return [t.cpu().numpy() for t in h] if isinstance(h, list) else h.cpu().numpy()
+
+
+def stack(feats):  # list of per-batch arrays -> array; list of per-batch lists -> one array per layer
+    if isinstance(feats[0], list):
+        return [np.vstack([f[i] for f in feats]) for i in range(len(feats[0]))]
+    return np.vstack(feats)
+
+
 def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_ms=25):
     files = sorted(Path(folder).glob("*.png"))
     if not files:
@@ -99,18 +127,17 @@ def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_
             with torch.no_grad():
                 if kind == "dino":
                     out = model(**inp, output_hidden_states=True)
-                    h = (out.last_hidden_state if layer == -1 else out.hidden_states[layer])[:, 0]
+                    h = pooled(out, layer, lambda t: t[:, 0], out.last_hidden_state)
                 else:
                     out = model(**inp, output_hidden_states=True)
-                    h = out.hidden_states[layer]
-                    h = h.mean(dim=(2, 3)) if h.dim() == 4 else h[:, 0]  # CNN: GAP, ViT: CLS
+                    h = pooled(out, layer, lambda t: t.mean(dim=(2, 3)) if t.dim() == 4 else t[:, 0])  # CNN: GAP, ViT: CLS
                     conf, idx = out.logits.softmax(-1).max(-1)
                     for j, (c, k) in enumerate(zip(conf.tolist(), idx.tolist())):
                         labels[i + j] = model.config.id2label[k]
                         confs[i + j] = c
-            feats.append(h.cpu().numpy())
+            feats.append(to_np(h))
             progress(min(i + BATCH, len(files)), len(files))
-        return files, np.vstack(feats), labels, confs
+        return files, stack(feats), labels, confs
 
     # audio models: use the wavs matching the PNG names
     wavs = [f.with_suffix(".wav") for f in files]
@@ -140,24 +167,26 @@ def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_
                 inp = fe(x, sampling_rate=sr, return_tensors="pt").input_features.to(DEVICE)
                 n = min(1500, max(1, int(len(x) / sr * 50)))
                 out = model(inp, output_hidden_states=True)
-                h = (out.last_hidden_state if layer == -1 else out.hidden_states[layer])[:, :n].mean(1)
+                h = pooled(out, layer, lambda t: t[:, :n].mean(1), out.last_hidden_state)
             else:
                 inp = fe(x, sampling_rate=sr, return_tensors="pt").to(DEVICE)
                 if kind == "ast":
                     out = model(**inp, output_hidden_states=True)
-                    h = out.hidden_states[layer][:, :2].mean(1)
+                    h = pooled(out, layer, lambda t: t[:, :2].mean(1))
                     c, k = out.logits.softmax(-1).max(-1)
                     labels[i] = model.config.id2label[int(k)]
                     confs[i] = float(c)
                 elif kind == "clap":
                     h = model.get_audio_features(**inp)
                     h = getattr(h, "pooler_output", h)
+                    if layer == "all":
+                        h = [h]  # no layer structure
                 else:
                     out = model(**inp, output_hidden_states=True)
-                    h = (out.last_hidden_state if layer == -1 else out.hidden_states[layer]).mean(1)
-        feats.append(h.cpu().numpy())
+                    h = pooled(out, layer, lambda t: t.mean(1), out.last_hidden_state)
+        feats.append(to_np(h))
         progress(i + 1, len(wavs))
-    return files, np.vstack(feats), labels, confs
+    return files, stack(feats), labels, confs
 
 
 FEATS = ["f0", "F1", "F2", "F3", "CoG", "SD", "skew", "kurt"]
@@ -247,6 +276,40 @@ def clip_row(wav, params, manual_ms=None):
     return r
 
 
+LR_C = 0.1  # strong L2: few clips, many dimensions
+
+
+def clip_label(name):
+    return "non_pal" if "_non_pal" in name else "pal" if "_pal" in name else None
+
+
+def wav_props(w):
+    """Duration (ms), sample rate, channels, RMS and peak level (dB): what a 'cheating' classifier could use."""
+    x, sr = sf.read(str(w), dtype="float32")
+    ch = 1 if x.ndim == 1 else x.shape[1]
+    x = x if x.ndim == 1 else x.mean(1)
+    return [len(x) / sr * 1000, sr, ch, 20 * np.log10(np.sqrt((x ** 2).mean()) + 1e-12),
+            20 * np.log10(np.abs(x).max() + 1e-12)]
+
+
+def evaluate(X, y, groups):
+    """Out-of-fold (balanced accuracy, confusion matrix, scheme) of a logistic regression probe.
+    Leave-one-speaker-out if there are >= 2 speakers, else stratified k-fold (optimistic)."""
+    X = np.asarray(X, dtype=float)
+    clf = make_pipeline(SimpleImputer(strategy="median"), StandardScaler(),
+                        LogisticRegression(C=LR_C, class_weight="balanced", max_iter=2000))
+    if len(set(groups)) >= 2:
+        pred = cross_val_predict(clf, X, y, groups=groups, cv=LeaveOneGroupOut())
+        scheme = "leave-one-speaker-out"
+    else:
+        k = min(5, int(min(np.unique(y, return_counts=True)[1])))
+        if k < 2:
+            raise ValueError("Need at least 2 clips per class")
+        pred = cross_val_predict(clf, X, y, cv=StratifiedKFold(k, shuffle=True, random_state=0))
+        scheme = f"{k}-fold, single speaker (optimistic)"
+    return balanced_accuracy_score(y, pred), confusion_matrix(y, pred, labels=sorted(set(y))), scheme
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -311,6 +374,14 @@ class App(tk.Tk):
                                         ("f0/formants window ms", self.vow_ms, 10, 500, 10)]:
             ttk.Label(top3, text=label).pack(side="left", padx=(10, 0))
             ttk.Spinbox(top3, from_=lo, to=hi, increment=inc, textvariable=var, width=6).pack(side="left", padx=2)
+
+        top4 = ttk.Frame(self)
+        top4.pack(fill="x", padx=6)
+        self.spk_rx = tk.StringVar(value=r"^(.*?)_\d+_\d+_")
+        ttk.Label(top4, text="pal vs non_pal classifier (labels from the file names). Speaker regex, group 1:").pack(side="left")
+        ttk.Entry(top4, textvariable=self.spk_rx, width=24).pack(side="left", padx=4)
+        self.clf_btn = ttk.Button(top4, text="Classify", command=self.classify)
+        self.clf_btn.pack(side="left", padx=4)
 
         self.status = tk.StringVar()
         ttk.Label(self, textvariable=self.status).pack(fill="x", padx=6)
@@ -542,6 +613,102 @@ class App(tk.Tk):
         df.loc[d.index, "cluster"] = [remap[c] for c in km.labels_]
         df.loc[d.index, "dist"] = np.linalg.norm(X - km.cluster_centers_[km.labels_], axis=1)
         self.f_fill(df.sort_values(["cluster", "dist"], na_position="last"))
+
+    def classify(self):
+        if not self.folder.get():
+            return messagebox.showwarning("Missing", "Pick a folder")
+        cfg = dict(folder=self.folder.get(), model=self.model.get(), layer=self.layer.get(),
+                   crop=self.crop.get(), min_ms=self.min_ms.get(), pad_ms=self.pad_ms.get(), rx=self.spk_rx.get(),
+                   params=dict(align=self.align.get(), hp=self.hp_hz.get(), frame=self.frame_ms.get(),
+                               thr=self.thr_db.get(), win=self.win_ms.get(), vow=self.vow_ms.get()))
+        manual = self.manual if self.manual_folder == cfg["folder"] else {}
+        self.clf_btn.state(["disabled"])
+        threading.Thread(target=self.clf_work, args=(cfg, manual), daemon=True).start()
+
+    def clf_work(self, cfg, manual):
+        try:
+            prog = lambda a, b: self.after(0, self.status.set, f"Embedding {a}/{b}…")
+            files, Xs, _, _ = extract(cfg["folder"], cfg["model"], prog, "all", cfg["crop"],
+                                      cfg["min_ms"], cfg["pad_ms"])
+            Xs = Xs if isinstance(Xs, list) else [Xs]
+            names = [f.name for f in files]
+            lab = [clip_label(n) for n in names]
+            keep = np.array([l is not None for l in lab])
+            y = np.array([l for l in lab if l is not None])
+            if len(set(y)) < 2:
+                raise ValueError("Need clips of both classes ('_pal' and '_non_pal' in the file names)")
+
+            def speaker(n):
+                m = re.search(cfg["rx"], n)
+                return m.group(1) if m and m.groups() else "?"
+            nm = [n for n, k in zip(names, keep) if k]
+            groups = np.array([speaker(n) for n in nm])
+
+            L = len(Xs)
+            sel = 0 if L == 1 else cfg["layer"]
+            if not -L <= sel < L:
+                raise ValueError(f"Layer {sel} out of range for this model (0..{L - 1})")
+            sel %= L
+            res = []
+            for l, X in enumerate(Xs):
+                self.after(0, self.status.set, f"Probing layer {l + 1}/{L}…")
+                res.append(evaluate(X[keep], y, groups))
+
+            def safe(f):
+                try:
+                    return f()
+                except Exception as e:
+                    return f"failed: {e}"
+            wavs = [Path(cfg["folder"]) / (Path(n).stem + ".wav") for n in nm]
+            base = []
+            if all(w.exists() for w in wavs):
+                base.append(("duration / sample rate / channels / level only",
+                             safe(lambda: evaluate(np.array([wav_props(w) for w in wavs]), y, groups))))
+                try:
+                    import parselmouth  # noqa: F401
+                    self.after(0, self.status.set, "Acoustic features…")
+                    rows = [clip_row(w, cfg["params"], manual.get(n)) for w, n in zip(wavs, nm)]
+                    mode = "burst-aligned" if cfg["params"]["align"] else "whole clip"
+                    base.append((f"acoustic features ({mode})",
+                                 safe(lambda: evaluate(np.array([[r[c] for c in FEATS] for r in rows]), y, groups))))
+                except ImportError:
+                    base.append(("acoustic features: skipped (pip install praat-parselmouth)", None))
+            else:
+                base.append(("baselines skipped: some wav files are missing", None))
+
+            classes = [str(c) for c in sorted(set(y))]
+            lines = [
+                "Clips: %d (%s)" % (len(y), ", ".join(f"{c} {int((y == c).sum())}" for c in classes))
+                + (f", skipped {int((~keep).sum())} without _pal/_non_pal" if (~keep).any() else "")
+                + f" | speakers: {len(set(groups))} | validation: {res[0][2]}",
+            ]
+            if "?" in groups:
+                lines.append(f"{int((groups == '?').sum())} clips did not match the speaker regex (grouped as '?')")
+            lines += [f"Model: {cfg['model']} | logistic regression (C={LR_C}, balanced) | chance = 0.50", "",
+                      f"Selected layer {cfg['layer']} (index {sel}): balanced accuracy {res[sel][0]:.2f}",
+                      f"confusion (rows = true, cols = predicted; order {classes}):",
+                      np.array2string(res[sel][1], separator=" "), "", "Layer sweep (balanced accuracy):"]
+            lines += [f"  {l:>3}  {r[0]:.2f}  {'#' * int(r[0] * 30)}" for l, r in enumerate(res)]
+            b = max(range(L), key=lambda l: res[l][0])
+            lines += [f"best: layer {b} ({res[b][0]:.2f}); picked on the same folds, so optimistic", "",
+                      "Baselines (same validation):"]
+            for name, r in base:
+                lines.append(f"  {name}" + (f": {r[0]:.2f}" if isinstance(r, tuple) else f": {r}" if r else ""))
+            self.after(0, self.show_report, "\n".join(lines))
+        except Exception as e:
+            self.after(0, messagebox.showerror, "Error", str(e))
+            self.after(0, self.status.set, "Error")
+        finally:
+            self.after(0, self.clf_btn.state, ["!disabled"])
+
+    def show_report(self, text):
+        win = tk.Toplevel(self)
+        win.title("Classification")
+        win.geometry("780x560")
+        t = tk.Text(win, font="TkFixedFont", wrap="none")
+        t.insert("1.0", text)
+        t.pack(fill="both", expand=True)
+        self.status.set("Classification done")
 
     def on_model(self, *_):
         img = kind_of(self.model.get()) in ("image", "dino")
