@@ -15,6 +15,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from PIL import Image, ImageTk
 from scipy.signal import butter, resample_poly, sosfiltfilt
+from scipy.signal import windows as sw
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.impute import SimpleImputer
@@ -44,6 +45,42 @@ PRESETS = [
 ]
 
 PNG_NOTE = "filter ignored: PNG models use the spectrogram images, which are not regenerated"
+
+WINDOWS = ["rectangular", "hann", "hamming", "blackman", "triangular", "gaussian", "tukey"]
+
+
+def make_window(n, w):
+    """Window of n samples. w = dict(shape, sigma, alpha). 'rectangular' = sharp cut (all ones).
+    gaussian: std = sigma * half-width; tukey: alpha = fraction of the window that is tapered."""
+    s = w["shape"]
+    if n < 2 or s == "rectangular":
+        return np.ones(n)
+    if s == "hann":
+        return sw.hann(n)
+    if s == "hamming":
+        return sw.hamming(n)
+    if s == "blackman":
+        return sw.blackman(n)
+    if s == "triangular":
+        return sw.triang(n)
+    if s == "gaussian":
+        return sw.gaussian(n, std=max(float(w["sigma"]), 1e-3) * (n - 1) / 2)
+    if s == "tukey":
+        return sw.tukey(n, alpha=min(max(float(w["alpha"]), 0.0), 1.0))
+    raise ValueError(f"Unknown window: {s}")
+
+
+def cut_sound(snd, t0, dur, w):
+    """Praat Sound -> new Sound holding [t0, t0+dur] (dur None = to the end) multiplied by window w."""
+    import parselmouth
+    sr = snd.sampling_frequency
+    x = snd.values[0]
+    i0 = int(round(t0 * sr))
+    i1 = len(x) if dur is None else min(len(x), i0 + int(round(dur * sr)))
+    seg = x[i0:i1]
+    if len(seg) < 2:
+        raise ValueError("segment too short")
+    return parselmouth.Sound(seg * make_window(len(seg), w), sampling_frequency=sr)
 
 
 def kind_of(name):
@@ -141,14 +178,14 @@ def stack(feats):  # list of per-batch arrays -> array; list of per-batch lists 
     return np.vstack(feats)
 
 
-def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_ms=25, filt=None, burst=None):
+def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_ms=25, filt=None, burst=None, seg=None):
     files = sorted(Path(folder).glob("*.png"))
     if not files:
         raise ValueError("No PNG found in folder")
     kind = kind_of(model_name)
     labels, confs, feats = [""] * len(files), [0.0] * len(files), []
 
-    if kind in ("image", "dino"):  # works on the PNGs; the wav filter does not apply here
+    if kind in ("image", "dino"):  # works on the PNGs; the wav filter / segment window do not apply here
         proc = AutoImageProcessor.from_pretrained(model_name)
         cls = AutoModel if kind == "dino" else AutoModelForImageClassification
         model = cls.from_pretrained(model_name).to(DEVICE).eval()
@@ -202,6 +239,10 @@ def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_
                 burst["missing"].append(files[i].name)  # no burst found: whole clip is used
             else:
                 x = x[min(int(t * sr), max(len(x) - 1, 0)):]
+        if seg:  # cut (optionally) to seg['ms'] and apply the window BEFORE zero-padding
+            if seg["ms"] > 0:
+                x = x[:max(1, int(seg["ms"] * sr / 1000))]
+            x = (x * make_window(len(x), seg["w"])).astype("float32")
         floor = MIN_LEN if kind == "ssl" else 0
         lo = max(int(min_ms * sr / 1000), floor)  # clips shorter than this ...
         hi = max(int(pad_ms * sr / 1000), floor, lo)  # ... are zero-padded up to this
@@ -239,14 +280,16 @@ F0_RANGE = (75, 500)  # Hz, pitch search range
 FORMANT_MAX = 5500    # Hz, Praat "maximum formant" (about 5500 female / 5000 male)
 
 
-def acoustic_features(wav, burst=None, win_ms=20, vow_ms=50, fwav=None, filt_pitch=False):
+def acoustic_features(wav, burst=None, win_ms=20, vow_ms=50, fwav=None, filt_pitch=False, wm=None, wv=None):
     """Mean f0, mean F1-F3 (Praat) and spectral CoG / SD / skewness / kurtosis.
-    burst=None: whole clip. burst=t (s): spectral moments on [t, t+win_ms] (Hamming),
-    f0/formants on [t, t+vow_ms]. fwav = filtered copy of the clip: the moments are always taken
-    from it; f0/formants only if filt_pitch (a low cut would otherwise destroy f0 and F1).
-    A feature that cannot be computed is NaN."""
+    burst=None: whole clip. burst=t (s): spectral moments on [t, t+win_ms] with window wm,
+    f0/formants on [t, t+vow_ms] with window wv (dicts for make_window). The window is also applied
+    to the whole clip when burst is None. fwav = filtered copy of the clip: the moments are always taken
+    from it; f0/formants only if filt_pitch. A feature that cannot be computed is NaN."""
     import parselmouth
     from parselmouth.praat import call
+    wm = wm or dict(shape="hamming", sigma=0.4, alpha=0.5)
+    wv = wv or dict(shape="rectangular", sigma=0.4, alpha=0.5)
     snd = parselmouth.Sound(str(wav)).convert_to_mono()
     if fwav is None or Path(fwav) == Path(wav):
         msnd = snd
@@ -254,17 +297,16 @@ def acoustic_features(wav, burst=None, win_ms=20, vow_ms=50, fwav=None, filt_pit
         msnd = parselmouth.Sound(str(fwav)).convert_to_mono()
     psnd = msnd if filt_pitch else snd
     r = dict.fromkeys(FEATS, np.nan)
-    if burst is None:
-        spec_snd, vow_snd = msnd, psnd
-    else:
-        t0 = min(max(burst, 0.0), snd.xmax - 1e-3)
-        try:
-            spec_snd = msnd.extract_part(t0, min(t0 + win_ms / 1000, msnd.xmax),
-                                         parselmouth.WindowShape.HAMMING, 1.0, False)
-            vow_snd = psnd.extract_part(t0, min(t0 + vow_ms / 1000, psnd.xmax),
-                                        parselmouth.WindowShape.RECTANGULAR, 1.0, False)
-        except Exception:
-            return r
+    try:
+        if burst is None:
+            spec_snd = cut_sound(msnd, 0.0, None, wm)
+            vow_snd = cut_sound(psnd, 0.0, None, wv)
+        else:
+            t0 = min(max(burst, 0.0), snd.xmax - 1e-3)
+            spec_snd = cut_sound(msnd, t0, win_ms / 1000, wm)
+            vow_snd = cut_sound(psnd, t0, vow_ms / 1000, wv)
+    except Exception:
+        return r
     try:
         pitch = vow_snd.to_pitch(pitch_floor=F0_RANGE[0], pitch_ceiling=F0_RANGE[1])
         r["f0"] = call(pitch, "Get mean", 0, 0, "Hertz")
@@ -314,7 +356,7 @@ def clip_row(wav, params, manual_ms=None):
     fw = filtered_path(wav, params.get("filt"))
     fp = params.get("filt_pitch", False)
     if not params["align"]:
-        r.update(acoustic_features(wav, fwav=fw, filt_pitch=fp))
+        r.update(acoustic_features(wav, fwav=fw, filt_pitch=fp, wm=params.get("wm"), wv=params.get("wv")))
         return r
     if manual_ms is not None:
         t = manual_ms / 1000
@@ -329,7 +371,7 @@ def clip_row(wav, params, manual_ms=None):
         r.update(dict.fromkeys(FEATS, np.nan))
         return r
     r["burst_ms"] = t * 1000
-    r.update(acoustic_features(wav, t, params["win"], params["vow"], fw, fp))
+    r.update(acoustic_features(wav, t, params["win"], params["vow"], fw, fp, params.get("wm"), params.get("wv")))
     # VOT: clips are cut exactly at voicing onset, so VOT = burst -> end of clip (always >= 0 here;
     # prevoicing / negative VOT cannot be captured by this definition)
     try:
@@ -389,7 +431,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Spectrogram clustering")
-        self.geometry("1400x730")
+        self.geometry("1400x760")
         self.df = None
         self.manual = {}  # file -> manual burst (ms from clip start)
         self.manual_folder = None
@@ -472,6 +514,28 @@ class App(tk.Tk):
                        "PNG models (convnext, dinov2) ignore it.").pack(side="left")
         self.fmode.trace_add("write", self.on_fmode)
 
+        # window shapes for the cut segments (models + acoustic features)
+        top6 = ttk.Frame(self)
+        top6.pack(fill="x", padx=6)
+        self.w_model = tk.StringVar(value="rectangular")
+        self.w_mom = tk.StringVar(value="hamming")
+        self.w_vow = tk.StringVar(value="rectangular")
+        self.seg_ms = tk.IntVar(value=0)
+        self.g_sigma = tk.DoubleVar(value=0.4)
+        self.t_alpha = tk.DoubleVar(value=0.5)
+        ttk.Label(top6, text="Windows (rectangular = sharp cut):  models").pack(side="left")
+        ttk.Combobox(top6, textvariable=self.w_model, values=WINDOWS, state="readonly", width=11).pack(side="left", padx=4)
+        ttk.Label(top6, text="length ms (0 = to end)").pack(side="left")
+        ttk.Spinbox(top6, from_=0, to=5000, increment=5, textvariable=self.seg_ms, width=6).pack(side="left", padx=4)
+        ttk.Label(top6, text="moments").pack(side="left", padx=(10, 0))
+        ttk.Combobox(top6, textvariable=self.w_mom, values=WINDOWS, state="readonly", width=11).pack(side="left", padx=4)
+        ttk.Label(top6, text="f0/formants").pack(side="left")
+        ttk.Combobox(top6, textvariable=self.w_vow, values=WINDOWS, state="readonly", width=11).pack(side="left", padx=4)
+        ttk.Label(top6, text="gauss σ").pack(side="left", padx=(10, 0))
+        ttk.Spinbox(top6, from_=0.05, to=2, increment=0.05, textvariable=self.g_sigma, width=5).pack(side="left", padx=2)
+        ttk.Label(top6, text="tukey α").pack(side="left", padx=(8, 0))
+        ttk.Spinbox(top6, from_=0, to=1, increment=0.1, textvariable=self.t_alpha, width=5).pack(side="left", padx=2)
+
         top4 = ttk.Frame(self)
         top4.pack(fill="x", padx=6)
         self.spk_rx = tk.StringVar(value=r"^(.*?)_\d+_\d+_")
@@ -510,7 +574,7 @@ class App(tk.Tk):
         self.spec = ttk.Label(body, anchor="n")
         body.add(self.spec, weight=1)
 
-    # ---- filter settings ----
+    # ---- filter / window settings ----
     def on_fmode(self, *_):  # sensible defaults when the mode changes
         m = self.fmode.get()
         if m == "stop":
@@ -529,6 +593,18 @@ class App(tk.Tk):
         except tk.TclError:
             raise ValueError("Filter: from / to / smoothing must be numbers")
 
+    def wspec(self, var):
+        try:
+            return dict(shape=var.get(), sigma=float(self.g_sigma.get()), alpha=float(self.t_alpha.get()))
+        except tk.TclError:
+            raise ValueError("Window: gauss sigma / tukey alpha must be numbers")
+
+    def cur_seg(self):
+        try:
+            return dict(ms=int(self.seg_ms.get()), w=self.wspec(self.w_model))
+        except tk.TclError:
+            raise ValueError("Model segment length must be a number")
+
     def burst_cfg(self):
         """Settings for 'audio models start at burst' (None if off). Uses the burst detector settings
         and the manual bursts of the current folder; 'missing' collects clips without a burst."""
@@ -541,7 +617,8 @@ class App(tk.Tk):
     def feat_params(self):
         return dict(align=self.align.get(), hp=self.hp_hz.get(), frame=self.frame_ms.get(),
                     thr=self.thr_db.get(), win=self.win_ms.get(), vow=self.vow_ms.get(),
-                    filt=self.cur_filt(), filt_pitch=self.f_pitch.get())
+                    filt=self.cur_filt(), filt_pitch=self.f_pitch.get(),
+                    wm=self.wspec(self.w_mom), wv=self.wspec(self.w_vow))
 
     def pick(self):
         d = filedialog.askdirectory()
@@ -553,8 +630,9 @@ class App(tk.Tk):
             return messagebox.showwarning("Missing", "Pick a folder")
         try:
             self.run_filt = self.cur_filt()
+            self.run_seg = self.cur_seg()
         except ValueError as e:
-            return messagebox.showerror("Filter", str(e))
+            return messagebox.showerror("Settings", str(e))
         self.run_burst = self.burst_cfg()
         self.run_folder = self.folder.get()
         self.run_btn.state(["disabled"])
@@ -564,7 +642,8 @@ class App(tk.Tk):
         try:
             prog = lambda a, b: self.after(0, self.status.set, f"Classifying {a}/{b}…")
             files, X, labels, confs = extract(self.folder.get(), self.model.get(), prog, self.layer.get(), self.crop.get(),
-                                              self.min_ms.get(), self.pad_ms.get(), self.run_filt, self.run_burst)
+                                              self.min_ms.get(), self.pad_ms.get(), self.run_filt, self.run_burst,
+                                              self.run_seg)
             k = self.k.get()
             if k > len(files):
                 raise ValueError(f"n clusters ({k}) > number of images ({len(files)})")
@@ -587,6 +666,8 @@ class App(tk.Tk):
                 notes.append(PNG_NOTE)
             if png and self.run_burst:
                 notes.append("burst start ignored: PNG models use the whole image")
+            if png and (self.run_seg["ms"] > 0 or self.run_seg["w"]["shape"] != "rectangular"):
+                notes.append("segment window ignored: PNG models use the whole image")
             if self.run_burst and not png and self.run_burst["missing"]:
                 notes.append(f"{len(self.run_burst['missing'])} clips without detected burst: whole clip used")
             self.after(0, self.show, df, "; ".join(notes))
@@ -620,7 +701,7 @@ class App(tk.Tk):
         try:
             self.fparams = self.feat_params()
         except ValueError as e:
-            return messagebox.showerror("Filter", str(e))
+            return messagebox.showerror("Settings", str(e))
         self.run_folder = self.folder.get()
         if self.run_folder != self.manual_folder:  # manual bursts belong to one folder
             self.manual, self.manual_folder = {}, self.run_folder
@@ -780,11 +861,12 @@ class App(tk.Tk):
             return messagebox.showwarning("Missing", "Pick a folder")
         try:
             params = self.feat_params()
+            seg = self.cur_seg()
         except ValueError as e:
-            return messagebox.showerror("Filter", str(e))
+            return messagebox.showerror("Settings", str(e))
         cfg = dict(folder=self.folder.get(), model=self.model.get(), layer=self.layer.get(),
                    crop=self.crop.get(), min_ms=self.min_ms.get(), pad_ms=self.pad_ms.get(), rx=self.spk_rx.get(),
-                   filt=params["filt"], burst=self.burst_cfg(), params=params)
+                   filt=params["filt"], burst=self.burst_cfg(), params=params, seg=seg)
         manual = self.manual if self.manual_folder == cfg["folder"] else {}
         self.clf_btn.state(["disabled"])
         threading.Thread(target=self.clf_work, args=(cfg, manual), daemon=True).start()
@@ -793,7 +875,7 @@ class App(tk.Tk):
         try:
             prog = lambda a, b: self.after(0, self.status.set, f"Embedding {a}/{b}…")
             files, Xs, _, _ = extract(cfg["folder"], cfg["model"], prog, "all", cfg["crop"],
-                                      cfg["min_ms"], cfg["pad_ms"], cfg["filt"], cfg["burst"])
+                                      cfg["min_ms"], cfg["pad_ms"], cfg["filt"], cfg["burst"], cfg["seg"])
             Xs = Xs if isinstance(Xs, list) else [Xs]
             names = [f.name for f in files]
             lab = [clip_label(n) for n in names]
@@ -853,6 +935,13 @@ class App(tk.Tk):
                              + (" (also f0/formants)" if cfg["params"]["filt_pitch"] else " (moments only for f0/formants: raw)"))
                 if kind_of(cfg["model"]) in ("image", "dino"):
                     lines.append(f"NOTE: {PNG_NOTE} (baselines do use the filter)")
+            sg = cfg["seg"]
+            lines.append(f"Windows: models {sg['w']['shape']}"
+                         + (f" ({sg['ms']} ms)" if sg["ms"] > 0 else " (to end)")
+                         + f", moments {cfg['params']['wm']['shape']}, f0/formants {cfg['params']['wv']['shape']}"
+                         + f" | gauss sigma {sg['w']['sigma']:g}, tukey alpha {sg['w']['alpha']:g}")
+            if kind_of(cfg["model"]) in ("image", "dino") and (sg["ms"] > 0 or sg["w"]["shape"] != "rectangular"):
+                lines.append("NOTE: model segment window ignored: PNG models use the whole image (baselines do use theirs)")
             if cfg["burst"]:
                 if kind_of(cfg["model"]) in ("image", "dino"):
                     lines.append("NOTE: burst start ignored: PNG models use the whole image")
