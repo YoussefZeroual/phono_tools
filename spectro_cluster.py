@@ -1,4 +1,6 @@
+import hashlib
 import re
+import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -41,6 +43,8 @@ PRESETS = [
     "laion/clap-htsat-unfused",
 ]
 
+PNG_NOTE = "filter ignored: PNG models use the spectrogram images, which are not regenerated"
+
 
 def kind_of(name):
     n = name.lower()
@@ -65,6 +69,33 @@ def load_wav(path, sr):
         g = int(np.gcd(int(s), int(sr)))
         x = resample_poly(x, int(sr) // g, int(s) // g).astype("float32")
     return x
+
+
+def filtered_path(w, filt):
+    """Path of the wav after a Praat Hann filter (cached in the temp dir), or w itself if filt is None.
+    filt = dict(mode='stop'|'pass', lo, hi, sm) in Hz. The whole clip is filtered once, so every
+    later step (playback, burst-aligned windows, audio models) sees the same filtered signal."""
+    w = Path(w)
+    if not filt:
+        return w
+    import parselmouth
+    from parselmouth.praat import call
+    tag = f"{filt['mode']}_{filt['lo']:g}_{filt['hi']:g}_{filt['sm']:g}"
+    folder_id = hashlib.md5(str(w.parent.resolve()).encode()).hexdigest()[:8]
+    d = Path(tempfile.gettempdir()) / "spec_cluster_filt" / folder_id / tag
+    out = d / w.name
+    if out.exists() and out.stat().st_mtime >= w.stat().st_mtime:
+        return out
+    d.mkdir(parents=True, exist_ok=True)
+    snd = parselmouth.Sound(str(w))
+    nyq = snd.sampling_frequency / 2
+    lo, hi = min(filt["lo"], nyq), min(filt["hi"], nyq)
+    cmd = "Filter (stop Hann band)" if filt["mode"] == "stop" else "Filter (pass Hann band)"
+    res = call(snd, cmd, lo, hi, filt["sm"])
+    if np.abs(res.values).max() > 0.99:  # avoid clipping when saving as 16-bit
+        call(res, "Scale peak", 0.99)
+    res.save(str(out), "WAV")
+    return out
 
 
 # Pixel boxes (left, top, right, bottom) of the waveform / spectrogram panels in the PNGs
@@ -110,14 +141,14 @@ def stack(feats):  # list of per-batch arrays -> array; list of per-batch lists 
     return np.vstack(feats)
 
 
-def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_ms=25):
+def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_ms=25, filt=None, burst=None):
     files = sorted(Path(folder).glob("*.png"))
     if not files:
         raise ValueError("No PNG found in folder")
     kind = kind_of(model_name)
     labels, confs, feats = [""] * len(files), [0.0] * len(files), []
 
-    if kind in ("image", "dino"):  # works on the PNGs
+    if kind in ("image", "dino"):  # works on the PNGs; the wav filter does not apply here
         proc = AutoImageProcessor.from_pretrained(model_name)
         cls = AutoModel if kind == "dino" else AutoModelForImageClassification
         model = cls.from_pretrained(model_name).to(DEVICE).eval()
@@ -139,7 +170,7 @@ def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_
             progress(min(i + BATCH, len(files)), len(files))
         return files, stack(feats), labels, confs
 
-    # audio models: use the wavs matching the PNG names
+    # audio models: use the wavs matching the PNG names (filtered if requested)
     wavs = [f.with_suffix(".wav") for f in files]
     miss = [w.name for w in wavs if not w.exists()]
     if miss:
@@ -156,7 +187,21 @@ def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_
         model = model.encoder
     model = model.to(DEVICE).eval()
     for i, w in enumerate(wavs):
-        x = load_wav(w, sr)
+        x = load_wav(filtered_path(w, filt), sr)
+        if burst:  # the audio fed to the model starts at the burst (burst found on the ORIGINAL wav)
+            t = burst["manual"].get(files[i].name)
+            t = t / 1000 if t is not None else None
+            if t is None:
+                try:
+                    xo, so = sf.read(str(w), dtype="float32")
+                    xo = xo.mean(1) if xo.ndim > 1 else xo
+                    t = detect_burst(xo, so, burst["hp"], burst["frame"], burst["thr"])
+                except Exception:
+                    t = None
+            if t is None:
+                burst["missing"].append(files[i].name)  # no burst found: whole clip is used
+            else:
+                x = x[min(int(t * sr), max(len(x) - 1, 0)):]
         floor = MIN_LEN if kind == "ssl" else 0
         lo = max(int(min_ms * sr / 1000), floor)  # clips shorter than this ...
         hi = max(int(pad_ms * sr / 1000), floor, lo)  # ... are zero-padded up to this
@@ -189,28 +234,35 @@ def extract(folder, model_name, progress, layer=-1, crop="both", min_ms=25, pad_
     return files, stack(feats), labels, confs
 
 
-FEATS = ["f0", "F1", "F2", "F3", "CoG", "SD", "skew", "kurt"]
+FEATS = ["f0", "F1", "F2", "F3", "CoG", "SD", "skew", "kurt", "VOT"]  # VOT (ms) = burst -> end of clip
 F0_RANGE = (75, 500)  # Hz, pitch search range
 FORMANT_MAX = 5500    # Hz, Praat "maximum formant" (about 5500 female / 5000 male)
 
 
-def acoustic_features(wav, burst=None, win_ms=20, vow_ms=50):
+def acoustic_features(wav, burst=None, win_ms=20, vow_ms=50, fwav=None, filt_pitch=False):
     """Mean f0, mean F1-F3 (Praat) and spectral CoG / SD / skewness / kurtosis.
     burst=None: whole clip. burst=t (s): spectral moments on [t, t+win_ms] (Hamming),
-    f0/formants on [t, t+vow_ms]. A feature that cannot be computed is NaN."""
+    f0/formants on [t, t+vow_ms]. fwav = filtered copy of the clip: the moments are always taken
+    from it; f0/formants only if filt_pitch (a low cut would otherwise destroy f0 and F1).
+    A feature that cannot be computed is NaN."""
     import parselmouth
     from parselmouth.praat import call
     snd = parselmouth.Sound(str(wav)).convert_to_mono()
+    if fwav is None or Path(fwav) == Path(wav):
+        msnd = snd
+    else:
+        msnd = parselmouth.Sound(str(fwav)).convert_to_mono()
+    psnd = msnd if filt_pitch else snd
     r = dict.fromkeys(FEATS, np.nan)
     if burst is None:
-        spec_snd = vow_snd = snd
+        spec_snd, vow_snd = msnd, psnd
     else:
         t0 = min(max(burst, 0.0), snd.xmax - 1e-3)
         try:
-            spec_snd = snd.extract_part(t0, min(t0 + win_ms / 1000, snd.xmax),
-                                        parselmouth.WindowShape.HAMMING, 1.0, False)
-            vow_snd = snd.extract_part(t0, min(t0 + vow_ms / 1000, snd.xmax),
-                                       parselmouth.WindowShape.RECTANGULAR, 1.0, False)
+            spec_snd = msnd.extract_part(t0, min(t0 + win_ms / 1000, msnd.xmax),
+                                         parselmouth.WindowShape.HAMMING, 1.0, False)
+            vow_snd = psnd.extract_part(t0, min(t0 + vow_ms / 1000, psnd.xmax),
+                                        parselmouth.WindowShape.RECTANGULAR, 1.0, False)
         except Exception:
             return r
     try:
@@ -254,10 +306,15 @@ def detect_burst(x, sr, hp_hz=1500, frame_ms=3.0, thr_db=8.0):
 
 
 def clip_row(wav, params, manual_ms=None):
-    """burst_ms + features of one clip; burst-aligned if params['align'] (NaN if no burst found)."""
+    """burst_ms + features (incl. VOT = clip end - burst) of one clip. The Hann filter (params['filt']) is applied to the whole
+    clip first; if params['align'], the windows then start at the burst (NaN if no burst found).
+    The burst is detected on the ORIGINAL wav (the detector has its own 1500 Hz high-pass, and a
+    user filter could remove the burst energy); burst times are identical in the filtered copy."""
     r = {"burst_ms": np.nan}
+    fw = filtered_path(wav, params.get("filt"))
+    fp = params.get("filt_pitch", False)
     if not params["align"]:
-        r.update(acoustic_features(wav))
+        r.update(acoustic_features(wav, fwav=fw, filt_pitch=fp))
         return r
     if manual_ms is not None:
         t = manual_ms / 1000
@@ -272,7 +329,14 @@ def clip_row(wav, params, manual_ms=None):
         r.update(dict.fromkeys(FEATS, np.nan))
         return r
     r["burst_ms"] = t * 1000
-    r.update(acoustic_features(wav, t, params["win"], params["vow"]))
+    r.update(acoustic_features(wav, t, params["win"], params["vow"], fw, fp))
+    # VOT: clips are cut exactly at voicing onset, so VOT = burst -> end of clip (always >= 0 here;
+    # prevoicing / negative VOT cannot be captured by this definition)
+    try:
+        vot = (sf.info(str(wav)).duration - t) * 1000
+        r["VOT"] = vot if vot > 0 else np.nan
+    except Exception:
+        r["VOT"] = np.nan
     return r
 
 
@@ -281,6 +345,17 @@ LR_C = 0.1  # strong L2: few clips, many dimensions
 
 def clip_label(name):
     return "non_pal" if "_non_pal" in name else "pal" if "_pal" in name else None
+
+
+EXPORT_COLS = ["file", "cluster", "pal"] + FEATS  # same columns as features.csv
+
+
+def pal_code(name):
+    """0 = non_pal, 1/2/3 = pal_A/B/C (case-insensitive), None if the name has no label."""
+    if "_non_pal" in name:
+        return 0
+    m = re.search(r"_pal_([ABCabc])", name)
+    return {"A": 1, "B": 2, "C": 3}[m.group(1).upper()] if m else None
 
 
 def wav_props(w):
@@ -314,7 +389,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Spectrogram clustering")
-        self.geometry("1400x700")
+        self.geometry("1400x730")
         self.df = None
         self.manual = {}  # file -> manual burst (ms from clip start)
         self.manual_folder = None
@@ -354,6 +429,8 @@ class App(tk.Tk):
         self.pad_sp = ttk.Spinbox(top2, from_=0, to=5000, textvariable=self.pad_ms, width=6)
         self.pad_sp.pack(side="left", padx=4)
         ttk.Label(top2, text="ms (wav2vec2/HuBERT/WavLM never go below 25)").pack(side="left")
+        self.m_burst = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top2, text="Audio models: start at burst", variable=self.m_burst).pack(side="left", padx=(12, 0))
         self.feat_btn = ttk.Button(top2, text="Acoustic features", command=self.open_features)
         self.feat_btn.pack(side="right")
         self.on_model()
@@ -374,6 +451,26 @@ class App(tk.Tk):
                                         ("f0/formants window ms", self.vow_ms, 10, 500, 10)]:
             ttk.Label(top3, text=label).pack(side="left", padx=(10, 0))
             ttk.Spinbox(top3, from_=lo, to=hi, increment=inc, textvariable=var, width=6).pack(side="left", padx=2)
+
+        # Hann filter applied to the whole wav: playback, audio models, acoustic features, classifier
+        top5 = ttk.Frame(self)
+        top5.pack(fill="x", padx=6)
+        self.fmode = tk.StringVar(value="none")
+        self.f_lo = tk.DoubleVar(value=0)
+        self.f_hi = tk.DoubleVar(value=500)
+        self.f_sm = tk.DoubleVar(value=100)
+        self.f_pitch = tk.BooleanVar(value=False)
+        ttk.Label(top5, text="Hann filter on wavs:").pack(side="left")
+        ttk.Combobox(top5, textvariable=self.fmode, values=["none", "stop", "pass"],
+                     state="readonly", width=6).pack(side="left", padx=4)
+        for label, var in [("from Hz", self.f_lo), ("to Hz", self.f_hi), ("smoothing Hz", self.f_sm)]:
+            ttk.Label(top5, text=label).pack(side="left", padx=(8, 0))
+            ttk.Spinbox(top5, from_=0, to=48000, increment=50, textvariable=var, width=7).pack(side="left", padx=2)
+        ttk.Checkbutton(top5, text="also f0/formants", variable=self.f_pitch).pack(side="left", padx=8)
+        ttk.Label(top5, foreground="gray",
+                  text="Applies to playback, audio models, acoustic features and classifier. "
+                       "PNG models (convnext, dinov2) ignore it.").pack(side="left")
+        self.fmode.trace_add("write", self.on_fmode)
 
         top4 = ttk.Frame(self)
         top4.pack(fill="x", padx=6)
@@ -413,6 +510,39 @@ class App(tk.Tk):
         self.spec = ttk.Label(body, anchor="n")
         body.add(self.spec, weight=1)
 
+    # ---- filter settings ----
+    def on_fmode(self, *_):  # sensible defaults when the mode changes
+        m = self.fmode.get()
+        if m == "stop":
+            self.f_lo.set(0)
+            self.f_hi.set(500)
+        elif m == "pass":
+            self.f_lo.set(500)
+            self.f_hi.set(24000)
+
+    def cur_filt(self):
+        m = self.fmode.get()
+        if m == "none":
+            return None
+        try:
+            return dict(mode=m, lo=float(self.f_lo.get()), hi=float(self.f_hi.get()), sm=float(self.f_sm.get()))
+        except tk.TclError:
+            raise ValueError("Filter: from / to / smoothing must be numbers")
+
+    def burst_cfg(self):
+        """Settings for 'audio models start at burst' (None if off). Uses the burst detector settings
+        and the manual bursts of the current folder; 'missing' collects clips without a burst."""
+        if not self.m_burst.get():
+            return None
+        manual = dict(self.manual) if self.manual_folder == self.folder.get() else {}
+        return dict(hp=self.hp_hz.get(), frame=self.frame_ms.get(), thr=self.thr_db.get(),
+                    manual=manual, missing=[])
+
+    def feat_params(self):
+        return dict(align=self.align.get(), hp=self.hp_hz.get(), frame=self.frame_ms.get(),
+                    thr=self.thr_db.get(), win=self.win_ms.get(), vow=self.vow_ms.get(),
+                    filt=self.cur_filt(), filt_pitch=self.f_pitch.get())
+
     def pick(self):
         d = filedialog.askdirectory()
         if d:
@@ -421,6 +551,11 @@ class App(tk.Tk):
     def run(self):
         if not self.folder.get():
             return messagebox.showwarning("Missing", "Pick a folder")
+        try:
+            self.run_filt = self.cur_filt()
+        except ValueError as e:
+            return messagebox.showerror("Filter", str(e))
+        self.run_burst = self.burst_cfg()
         self.run_folder = self.folder.get()
         self.run_btn.state(["disabled"])
         threading.Thread(target=self.work, daemon=True).start()
@@ -429,7 +564,7 @@ class App(tk.Tk):
         try:
             prog = lambda a, b: self.after(0, self.status.set, f"Classifying {a}/{b}…")
             files, X, labels, confs = extract(self.folder.get(), self.model.get(), prog, self.layer.get(), self.crop.get(),
-                                       self.min_ms.get(), self.pad_ms.get())
+                                              self.min_ms.get(), self.pad_ms.get(), self.run_filt, self.run_burst)
             k = self.k.get()
             if k > len(files):
                 raise ValueError(f"n clusters ({k}) > number of images ({len(files)})")
@@ -446,14 +581,22 @@ class App(tk.Tk):
                 "conf": np.round(confs, 4), "dist_to_centroid": np.round(dist, 4),
                 "pc1": xy[:, 0], "pc2": xy[:, 1],
             }).sort_values(["cluster", "dist_to_centroid"]).reset_index(drop=True)
-            self.after(0, self.show, df)
+            png = kind_of(self.model.get()) in ("image", "dino")
+            notes = []
+            if png and self.run_filt:
+                notes.append(PNG_NOTE)
+            if png and self.run_burst:
+                notes.append("burst start ignored: PNG models use the whole image")
+            if self.run_burst and not png and self.run_burst["missing"]:
+                notes.append(f"{len(self.run_burst['missing'])} clips without detected burst: whole clip used")
+            self.after(0, self.show, df, "; ".join(notes))
         except Exception as e:
             self.after(0, messagebox.showerror, "Error", str(e))
             self.after(0, self.status.set, "Error")
         finally:
             self.after(0, self.run_btn.state, ["!disabled"])
 
-    def show(self, df):
+    def show(self, df, note=""):
         self.df = df
         self.tree.delete(*self.tree.get_children())
         for r in df.itertuples():
@@ -469,14 +612,16 @@ class App(tk.Tk):
         self.ax.set_title(f"{len(df)} images, {df.cluster.nunique()} clusters")
         self.fig.tight_layout()
         self.canvas.draw()
-        self.status.set("Done")
+        self.status.set("Done" + (f" ({note})" if note else ""))
 
     def open_features(self):
         if not self.folder.get():
             return messagebox.showwarning("Missing", "Pick a folder")
+        try:
+            self.fparams = self.feat_params()
+        except ValueError as e:
+            return messagebox.showerror("Filter", str(e))
         self.run_folder = self.folder.get()
-        self.fparams = dict(align=self.align.get(), hp=self.hp_hz.get(), frame=self.frame_ms.get(),
-                            thr=self.thr_db.get(), win=self.win_ms.get(), vow=self.vow_ms.get())
         if self.run_folder != self.manual_folder:  # manual bursts belong to one folder
             self.manual, self.manual_folder = {}, self.run_folder
         self.feat_btn.state(["disabled"])
@@ -526,6 +671,7 @@ class App(tk.Tk):
         ttk.Spinbox(bar, from_=2, to=50, textvariable=self.fk, width=4).pack(side="left", padx=4)
         ttk.Button(bar, text="Cluster", command=self.f_cluster).pack(side="left", padx=4)
         ttk.Button(bar, text="Sort by checked", command=self.f_sort_checked).pack(side="left", padx=4)
+        ttk.Button(bar, text="Export CSV", command=self.f_export).pack(side="right", padx=4)
 
         frame = ttk.Frame(win)
         frame.pack(fill="both", expand=True, padx=6, pady=(0, 6))
@@ -541,7 +687,9 @@ class App(tk.Tk):
         sb.pack(side="right", fill="y")
         self.fsort = None
         self.f_fill(df)
-        self.status.set(f"Features computed for {len(df)} clips")
+        fl = self.fparams.get("filt")
+        ftxt = f", filter {fl['mode']} {fl['lo']:g}-{fl['hi']:g} Hz (smoothing {fl['sm']:g})" if fl else ""
+        self.status.set(f"Features computed for {len(df)} clips{ftxt}")
 
     def f_fill(self, df):
         self.fdf = df.reset_index(drop=True)
@@ -614,13 +762,29 @@ class App(tk.Tk):
         df.loc[d.index, "dist"] = np.linalg.norm(X - km.cluster_centers_[km.labels_], axis=1)
         self.f_fill(df.sort_values(["cluster", "dist"], na_position="last"))
 
+    def f_export(self):  # same columns as features.csv: file,cluster,pal,f0,...,kurt
+        if getattr(self, "fdf", None) is None or self.fdf.empty:
+            return messagebox.showwarning("Export", "Nothing to export", parent=self.fwin)
+        p = filedialog.asksaveasfilename(parent=self.fwin, defaultextension=".csv",
+                                         initialfile="features.csv", filetypes=[("CSV", "*.csv")])
+        if not p:
+            return
+        out = self.fdf.assign(pal=self.fdf["file"].map(pal_code))[EXPORT_COLS].copy()
+        out["cluster"] = out["cluster"].astype("Int64")
+        out["pal"] = out["pal"].astype("Int64")
+        out.to_csv(p, index=False, float_format="%.2f")
+        self.status.set(f"Exported {len(out)} rows to {Path(p).name}")
+
     def classify(self):
         if not self.folder.get():
             return messagebox.showwarning("Missing", "Pick a folder")
+        try:
+            params = self.feat_params()
+        except ValueError as e:
+            return messagebox.showerror("Filter", str(e))
         cfg = dict(folder=self.folder.get(), model=self.model.get(), layer=self.layer.get(),
                    crop=self.crop.get(), min_ms=self.min_ms.get(), pad_ms=self.pad_ms.get(), rx=self.spk_rx.get(),
-                   params=dict(align=self.align.get(), hp=self.hp_hz.get(), frame=self.frame_ms.get(),
-                               thr=self.thr_db.get(), win=self.win_ms.get(), vow=self.vow_ms.get()))
+                   filt=params["filt"], burst=self.burst_cfg(), params=params)
         manual = self.manual if self.manual_folder == cfg["folder"] else {}
         self.clf_btn.state(["disabled"])
         threading.Thread(target=self.clf_work, args=(cfg, manual), daemon=True).start()
@@ -629,7 +793,7 @@ class App(tk.Tk):
         try:
             prog = lambda a, b: self.after(0, self.status.set, f"Embedding {a}/{b}…")
             files, Xs, _, _ = extract(cfg["folder"], cfg["model"], prog, "all", cfg["crop"],
-                                      cfg["min_ms"], cfg["pad_ms"])
+                                      cfg["min_ms"], cfg["pad_ms"], cfg["filt"], cfg["burst"])
             Xs = Xs if isinstance(Xs, list) else [Xs]
             names = [f.name for f in files]
             lab = [clip_label(n) for n in names]
@@ -663,7 +827,8 @@ class App(tk.Tk):
             base = []
             if all(w.exists() for w in wavs):
                 base.append(("duration / sample rate / channels / level only",
-                             safe(lambda: evaluate(np.array([wav_props(w) for w in wavs]), y, groups))))
+                             safe(lambda: evaluate(np.array([wav_props(filtered_path(w, cfg["filt"])) for w in wavs]),
+                                                   y, groups))))
                 try:
                     import parselmouth  # noqa: F401
                     self.after(0, self.status.set, "Acoustic features…")
@@ -677,11 +842,23 @@ class App(tk.Tk):
                 base.append(("baselines skipped: some wav files are missing", None))
 
             classes = [str(c) for c in sorted(set(y))]
+            fl = cfg["filt"]
             lines = [
                 "Clips: %d (%s)" % (len(y), ", ".join(f"{c} {int((y == c).sum())}" for c in classes))
                 + (f", skipped {int((~keep).sum())} without _pal/_non_pal" if (~keep).any() else "")
                 + f" | speakers: {len(set(groups))} | validation: {res[0][2]}",
             ]
+            if fl:
+                lines.append(f"Hann filter: {fl['mode']} {fl['lo']:g}-{fl['hi']:g} Hz, smoothing {fl['sm']:g}"
+                             + (" (also f0/formants)" if cfg["params"]["filt_pitch"] else " (moments only for f0/formants: raw)"))
+                if kind_of(cfg["model"]) in ("image", "dino"):
+                    lines.append(f"NOTE: {PNG_NOTE} (baselines do use the filter)")
+            if cfg["burst"]:
+                if kind_of(cfg["model"]) in ("image", "dino"):
+                    lines.append("NOTE: burst start ignored: PNG models use the whole image")
+                else:
+                    lines.append("Audio models start at the burst; clips without a detected burst "
+                                 f"(whole clip used): {len(cfg['burst']['missing'])}")
             if "?" in groups:
                 lines.append(f"{int((groups == '?').sum())} clips did not match the speaker regex (grouped as '?')")
             lines += [f"Model: {cfg['model']} | logistic regression (C={LR_C}, balanced) | chance = 0.50", "",
@@ -761,9 +938,15 @@ class App(tk.Tk):
         sd.stop()
         if not wav.exists():
             return self.status.set(f"Missing: {wav.name}")
-        data, sr = sf.read(wav)
+        try:
+            filt = self.cur_filt()
+            wav_play = filtered_path(wav, filt)  # plays what the models / features see
+        except Exception as e:
+            return self.status.set(f"Filter failed ({e}); not playing")
+        data, sr = sf.read(wav_play)
         sd.play(data, sr)
-        self.status.set(f"Playing {wav.name}")
+        tag = f" [{filt['mode']} {filt['lo']:g}-{filt['hi']:g} Hz]" if filt else ""
+        self.status.set(f"Playing {wav.name}{tag}")
 
     def save_png(self):
         if self.df is None:

@@ -1,0 +1,20 @@
+[
+ {
+  "ref_clip": "/home/joe/Downloads/french_voices/clips/common_voice_fr_45222602.mp3",
+  "ref_text": "Il s'est particulièrement spécialisé dans les paysages visionnaires et les grandes fresques symboliques.",
+  "spk": "/home/joe/Downloads/french_voices/latents/common_voice_fr_45222602.spk",
+  "rvq": "/home/joe/Downloads/french_voices/latents/common_voice_fr_45222602.rvq",
+  "model": "/home/joe/models/qwentts/qwen-talker-1.7b-base-Q4_K_M.gguf",
+  "label": "pal",
+  "job": 1
+ },
+ {
+  "ref_clip": "/home/joe/Downloads/french_voices/clips/common_voice_fr_37959131.mp3",
+  "ref_text": "On trouve de petites variantes de ce texte dans des manuscrits anciens.",
+  "spk": "/home/joe/Downloads/french_voices/latents/common_voice_fr_37959131.spk",
+  "rvq": "/home/joe/Downloads/french_voices/latents/common_voice_fr_37959131.rvq",
+  "model": "/home/joe/models/qwentts/qwen-talker-1.7b-base-Q4_K_M.gguf",
+  "label": "non_pal",
+  "job": 2
+ }
+]
